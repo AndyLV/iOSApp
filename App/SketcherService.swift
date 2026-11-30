@@ -10,10 +10,11 @@ import Combine
 ///   * subscribe to notifications on characteristic 0xFFE3,
 ///   * write the 8-byte "send image" command,
 ///   * stream 128 lines x 160 px (RGB565, 2 bytes/px) with a fixed
-///     0.15 s delay before each line.
+///     0.15 s delay before each line, each line sent as a single
+///     write (the BLE stack fragments it the way bluez/bleak do on the PC).
 ///
-/// Write type and MTU chunking adapt to the device's characteristic
-/// properties, just like bluez/bleak do on the PC version.
+/// Characteristic discovery tries the UUID-specific GATT operation first
+/// (what bleak uses) and only then falls back to "read all".
 ///
 /// iOS cannot connect by a fixed MAC address, so the device is found by
 /// scanning; its identifier is remembered (UserDefaults) and reused on
@@ -27,7 +28,6 @@ final class SketcherService: NSObject, ObservableObject {
     private let imageWidth = 160
     private let imageHeight = 128
     private let lineDelayMs = 150                      // matches the Python script
-    private let maxFrameLength = 20                    // conservative BLE payload
 
     private let idKey = "sketcher.peripheral.id"
     private let nameKey = "sketcher.peripheral.name"
@@ -41,6 +41,7 @@ final class SketcherService: NSObject, ObservableObject {
         case connectFailed(String?)
         case phaseTimedOut(String)
         case noWwritableCharacteristic
+        case noWwritableCharacteristicDetail(String)
         case disconnected
         case encodeFailed
 
@@ -60,6 +61,8 @@ final class SketcherService: NSObject, ObservableObject {
                 return "Timed out while \(phase). Check the Bluetooth device and try again."
             case .noWwritableCharacteristic:
                 return "The sketcher data characteristic (0xFFE3) was not found or is not writable on this device."
+            case .noWwritableCharacteristicDetail(let detail):
+                return "Could not set up the data channel: \(detail). If the device worked with the PC app, this is a limitation of iOS's BLE stack with this firmware — a firmware update adding the standard 'Read By Group Type' GATT operation would fix it."
             case .disconnected:
                 return "The device disconnected during sending. Try again."
             case .encodeFailed:
@@ -108,7 +111,8 @@ final class SketcherService: NSObject, ObservableObject {
             let phase = Phase<T>()
             phase.continuation = cont
             begin(phase)
-            Task { @MainActor in
+            // Safety net so the phase can never hang — see withPhase doc.
+            _ = Task { @MainActor in
                 try? await Task.sleep(for: .seconds(seconds))
                 phase.fail(SketcherError.phaseTimedOut(label))
             }
@@ -129,20 +133,19 @@ final class SketcherService: NSObject, ObservableObject {
     private var targetPeripheral: CBPeripheral?
     private var targetCharacteristic: CBCharacteristic?
     private var writeType: CBCharacteristicWriteType = .withResponse
-    private var writeChunkLength = 20
 
     private var poweredOnPhase: Phase<Void>?
     private var connectPhase: Phase<Void>?
     private var servicesPhase: Phase<Void>?
-    private var charsPhase: Phase<Void>?
+    private var charsPhase: Phase<CBCharacteristic?>?
     private var notifyPhase: Phase<Void>?
     private var writePhase: Phase<Void>?
     private var acquirePhase: Phase<CBPeripheral?>?
     private var acquireTargetID: UUID?
 
     private var allCharacteristics: [CBCharacteristic] = []
-    private var expectedCharDiscovers = 0
-    private var receivedCharDiscovers = 0
+    private var charsError: String?
+    private var charDiagnosis: String?
 
     private var rememberedID: String? {
         UserDefaults.standard.string(forKey: idKey)
@@ -208,6 +211,7 @@ final class SketcherService: NSObject, ObservableObject {
         step = ""
         progress = 0
         notifications = 0
+        charDiagnosis = nil
         do {
             // Process the image first: no BLE involved, fail fast.
             let lines = try encode(image)
@@ -224,16 +228,15 @@ final class SketcherService: NSObject, ObservableObject {
             writeType = characteristic.properties.contains(.writeWithoutResponse)
                 ? .withoutResponse
                 : .withResponse
-            if writeType == .withResponse {
-                writeChunkLength = max(3, Int(peripheral.maximumWriteValueLength(for: .withResponse)) - 3)
-            } else {
-                writeChunkLength = maxFrameLength
-            }
+            charDiagnosis = describeCharacteristic(characteristic)
 
             try await write(sendCommand)
             for (i, line) in lines.enumerated() {
                 try await Task.sleep(for: .milliseconds(lineDelayMs))
                 try await write(Data(line))
+                if i == 0, let diagnosis = charDiagnosis {
+                    step = "Sending image… (\(diagnosis))"
+                }
                 progress = Double(i + 1) / Double(lines.count)
             }
 
@@ -304,8 +307,7 @@ final class SketcherService: NSObject, ObservableObject {
     private func configure(_ peripheral: CBPeripheral) async throws -> CBCharacteristic {
         targetPeripheral = peripheral
         allCharacteristics = []
-        expectedCharDiscovers = 0
-        receivedCharDiscovers = 0
+        charsError = nil
 
         step = "Connecting..."
         try await withPhase("connecting to the device", in: 20) { phase in
@@ -324,33 +326,56 @@ final class SketcherService: NSObject, ObservableObject {
             throw SketcherError.phaseTimedOut("reading services (device exposes none)")
         }
         step = "Reading device characteristics..."
-        expectedCharDiscovers = services.count
-        receivedCharDiscovers = 0
         allCharacteristics = []
+
+        let targetService = services.first { $0.uuid == CBUUID(string: "0000FFE0-0000-1000-8000-00805F9B34FB") }
+            ?? services.first
+
+        // Round 1 — the way bleak/bluez do it on the PC: ask for the exact
+        // 0xFFE3 characteristic by UUID. Many small custom BLE stacks
+        // (e.g. ESP32) answer only this operation, but not the "read all"
+        // operation CoreBluetooth issues for discoverCharacteristics(nil, for:).
+        var found: CBCharacteristic?
         do {
-            try await withPhase("reading the device's characteristics", in: 20) { phase in
+            found = try await withPhase("reading the 0xFFE3 characteristic", in: 15) { phase in
                 self.charsPhase = phase
-                for service in services {
-                    peripheral.discoverCharacteristics(nil, for: service)
-                }
+                peripheral.discoverCharacteristics([charUUID], for: targetService)
             }
         } catch {
-            // Custom BLE stacks are not required to answer characteristic
-            // discovery on every service — surface what iOS actually saw.
-            let seenServices = services.map { $0.uuid.uuidString.lowercased() }
-            let seenChars = allCharacteristics.map { $0.uuid.uuidString.lowercased() }
-            throw SketcherError.phaseTimedOut(
-                "reading the device's characteristics (services: \(seenServices.joined(separator: ", ")); characteristics seen: \(seenChars.joined(separator: ", ")))"
-            )
+            // Timeout or empty answer — fall through to the generic discovery.
         }
 
-        guard let characteristic = allCharacteristics.first(where: { $0.uuid == charUUID }),
-              characteristic.properties.contains(.write)
+        // Round 2 — fall back to "read all" (works on stacks that ignore
+        // the UUID-specific query).
+        if found == nil {
+            do {
+                found = try await withPhase("reading the device's characteristics", in: 15) { phase in
+                    self.charsPhase = phase
+                    for service in services {
+                        peripheral.discoverCharacteristics(nil, for: service)
+                    }
+                }
+            } catch {
+                // Phase timed out — nothing was answered.
+            }
+        }
+
+        guard let found else {
+            let seenServices = services.map { $0.uuid.uuidString.lowercased() }
+            let gattNote = charsError.map { " (device/GATT reported: \($0))" } ?? ""
+            throw SketcherError.noWwritableCharacteristicDetail(
+                "The device exposes the services [\(seenServices.joined(separator: ", "))], but iOS received no 0xFFE3 characteristic via any discovery request.\(gattNote)"
+            )
+        }
+        return try await validateCharacteristic(found)
+    }
+
+    private func validateCharacteristic(_ characteristic: CBCharacteristic) async throws -> CBCharacteristic {
+        guard characteristic.properties.contains(.write)
             || characteristic.properties.contains(.writeWithoutResponse)
         else {
             throw SketcherError.noWwritableCharacteristic
         }
-
         step = "Preparing data channel..."
         if characteristic.properties.contains(.notify) || characteristic.properties.contains(.indicate) {
             // Same as the Python script: subscribe to the "OK" notifications.
@@ -359,7 +384,7 @@ final class SketcherService: NSObject, ObservableObject {
             do {
                 try await withPhase("subscribing to device notifications", in: 10) { phase in
                     self.notifyPhase = phase
-                    peripheral.setNotifyValue(true, for: characteristic)
+                    self.targetPeripheral?.setNotifyValue(true, for: characteristic)
                 }
             } catch {
                 step = "Preparing data channel (no ack channel)"
@@ -374,21 +399,37 @@ final class SketcherService: NSObject, ObservableObject {
         }
         if peripheral.state != .connected { throw SketcherError.disconnected }
 
-        if writeType == .withoutResponse {
-            // Fire and forget; the BLE stack fragments long frames itself and
-            // the fixed delay between writes paces the device.
-            for chunk in data.chunked(size: writeChunkLength) {
-                peripheral.writeValue(chunk, for: characteristic, type: .withoutResponse)
-            }
-            return
-        }
-        // Write-with-response: wait for the ack for every chunk.
-        for chunk in data.chunked(size: writeChunkLength) {
+        let type: CBCharacteristicWriteType = writeType
+        if type == .withoutResponse {
+            // Fire and forget — exactly what bleak does on the PC. The BLE
+            // stack fragments long frames into ATT MTU pieces automatically;
+            // the fixed delay between lines paces the device.
+            peripheral.writeValue(data, for: characteristic, type: .withoutResponse)
+        } else {
             try await withPhase("writing data to the device", in: 5) { phase in
                 self.writePhase = phase
-                peripheral.writeValue(chunk, for: characteristic, type: .withResponse)
+                peripheral.writeValue(data, for: characteristic, type: .withResponse)
             }
         }
+    }
+
+    /// Human-readable summary of the data channel, shown on-screen while
+    /// sending so the exact write mode is visible on the phone.
+    private func describeCharacteristic(_ characteristic: CBCharacteristic) -> String {
+        let props = characteristic.properties
+        let names = [
+            props.contains(.broadcast) ? "broadcast" : nil,
+            props.contains(.read) ? "read" : nil,
+            props.contains(.writeWithoutResponse) ? "write-no-ack" : nil,
+            props.contains(.write) ? "write-ack" : nil,
+            props.contains(.notify) ? "notify" : nil,
+            props.contains(.indicate) ? "indicate" : nil,
+        ].compactMap { $0 }
+        let propertyLabel = names.isEmpty ? "no known properties" : names.joined(separator: ", ")
+        let writeLabel = writeType == .withoutResponse
+            ? "writes: no ack (same as PC script)"
+            : "writes: wait for ack"
+        return "0xFFE3: \(propertyLabel); \(writeLabel)"
     }
 
     private func disconnect() {
@@ -539,24 +580,6 @@ extension SketcherService: CBCentralManagerDelegate {
             }
         }
     }
-
-    nonisolated func centralManager(
-        _ central: CBCentralManager,
-        didWrite value: Data,
-        for characteristic: CBCharacteristic,
-        error: Error?
-    ) {
-        Task { @MainActor in
-            if let phase = self.writePhase {
-                self.writePhase = nil
-                if let error {
-                    phase.fail(SketcherError.disconnected)
-                } else {
-                    phase.finish(())
-                }
-            }
-        }
-    }
 }
 
 // MARK: - CBPeripheralDelegate
@@ -576,17 +599,28 @@ extension SketcherService: CBPeripheralDelegate {
         for service: CBService
     ) {
         Task { @MainActor in
-            self.allCharacteristics.append(contentsOf: characteristics)
-            self.receivedCharDiscovers += 1
-            // Some devices never answer characteristic discovery for every
-            // service. We only need 0xFFE3, so complete as soon as it shows
-            // up (or, alternatively, when everything has answered).
-            let found = self.allCharacteristics.contains { $0.uuid == self.charUUID }
-            if found || self.receivedCharDiscovers >= self.expectedCharDiscovers {
+            // Record any GATT error for diagnostics, e.g. the device
+            // answering with "not supported" for this discovery operation.
+            if let error = error {
+                if self.charsError == nil {
+                    self.charsError = error.localizedDescription
+                }
+                // The device explicitly refused/failed this request —
+                // don't wait out the round's timeout.
                 if let phase = self.charsPhase {
                     self.charsPhase = nil
-                    phase.finish(())
+                    phase.finish(nil)
                 }
+                return
+            }
+
+            guard !characteristics.isEmpty else { return }
+
+            self.allCharacteristics.append(contentsOf: characteristics)
+            let found = characteristics.first { $0.uuid == self.charUUID }
+            if let phase = self.charsPhase {
+                self.charsPhase = nil
+                phase.finish(found)
             }
         }
     }
@@ -635,22 +669,5 @@ extension SketcherService: CBPeripheralDelegate {
                 self.notifications += data.count > 0 ? 1 : 0
             }
         }
-    }
-}
-
-// MARK: - Helpers
-private extension Data {
-    /// Splits the data into chunks of at most `size` bytes.
-    func chunked(size: Int) -> [Data] {
-        let size = Swift.max(size, 1)
-        guard count > size else { return [self] }
-        var chunks: [Data] = []
-        var start = startIndex
-        while start < endIndex {
-            let end = index(start, offsetBy: size, limitedBy: endIndex) ?? endIndex
-            chunks.append(subdata(in: start..<end))
-            start = end
-        }
-        return chunks
     }
 }

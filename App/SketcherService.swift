@@ -328,8 +328,11 @@ final class SketcherService: NSObject, ObservableObject {
         step = "Reading device characteristics..."
         allCharacteristics = []
 
-        let targetService = services.first { $0.uuid == CBUUID(string: "0000FFE0-0000-1000-8000-00805F9B34FB") }
-            ?? services.first
+        guard let targetService = (services.first { $0.uuid == CBUUID(string: "0000FFE0-0000-1000-8000-00805F9B34FB") }
+            ?? services.first)
+        else {
+            throw SketcherError.phaseTimedOut("reading the device's services (none available)")
+        }
 
         // Round 1 — the way bleak/bluez do it on the PC: ask for the exact
         // 0xFFE3 characteristic by UUID. Many small custom BLE stacks
@@ -595,13 +598,13 @@ extension SketcherService: CBPeripheralDelegate {
 
     nonisolated func peripheral(
         _ peripheral: CBPeripheral,
-        didDiscoverCharacteristics characteristics: [CBCharacteristic],
-        for service: CBService
+        didDiscoverCharacteristicsFor service: CBService,
+        error: Error?
     ) {
         Task { @MainActor in
             // Record any GATT error for diagnostics, e.g. the device
             // answering with "not supported" for this discovery operation.
-            if let error = error {
+            if let error {
                 if self.charsError == nil {
                     self.charsError = error.localizedDescription
                 }
@@ -614,6 +617,9 @@ extension SketcherService: CBPeripheralDelegate {
                 return
             }
 
+            // The delegate does not pass the characteristics — read them
+            // back from the service.
+            let characteristics = service.characteristics ?? []
             guard !characteristics.isEmpty else { return }
 
             self.allCharacteristics.append(contentsOf: characteristics)
@@ -627,8 +633,8 @@ extension SketcherService: CBPeripheralDelegate {
 
     nonisolated func peripheral(
         _ peripheral: CBPeripheral,
-        didUpdateNotificationState error: Error?,
-        for characteristic: CBCharacteristic
+        didUpdateNotificationStateFor characteristic: CBCharacteristic,
+        error: Error?
     ) {
         Task { @MainActor in
             if let phase = self.notifyPhase {
@@ -661,12 +667,17 @@ extension SketcherService: CBPeripheralDelegate {
 
     nonisolated func peripheral(
         _ peripheral: CBPeripheral,
-        didReceive data: [UInt8],
-        for characteristic: CBCharacteristic
+        didUpdateValueFor characteristic: CBCharacteristic,
+        error: Error?
     ) {
         Task { @MainActor in
-            if let targetCharacteristic, characteristic.uuid == targetCharacteristic.uuid {
-                self.notifications += data.count > 0 ? 1 : 0
+            // "OK" notifications arriving from the sketcher.
+            if error == nil,
+               let targetCharacteristic,
+               characteristic.uuid == targetCharacteristic.uuid,
+               let value = characteristic.value,
+               !value.isEmpty {
+                self.notifications += 1
             }
         }
     }
